@@ -38,7 +38,7 @@ def _dirs():
         return []
     home = os.path.expanduser("~")
     out = ["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin",
-           "/home/linuxbrew/.linuxbrew/bin", os.path.join(home, ".linuxbrew", "bin"),
+           os.path.join(home, ".linuxbrew", "bin"),
            os.path.join(home, ".local", "bin"), os.path.join(home, "bin"),
            "/opt/homebrew/bin"]
     out += sorted(glob.glob("/opt/ffmpeg*/bin"))
