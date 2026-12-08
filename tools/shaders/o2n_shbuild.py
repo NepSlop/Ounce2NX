@@ -48,6 +48,15 @@ options:
                   waits while the sum would pass it; one larger than all of
                   it runs alone. Two builds at once each count only their
                   own compiles: give each a share
+  --cache DIR     a compile cache shared by work dirs (default: O2N_SHADER_CACHE
+                  when set and not "off", else none; the engine passes
+                  <work root>/uam-cache).
+                  Each compiled source goes in it under the hash of its GLSL,
+                  stage, register cap, the uam binary and uam's environment
+                  settings, so another game version, a new work dir or a
+                  re-extraction compiles only the sources no build compiled
+                  before (see "Compile cache")
+  --no-cache      no compile cache, whatever O2N_SHADER_CACHE says
   --uam PATH      default external/bin/o2n-uam (scripts/build-shader-tools.sh)
   --xlate PATH    default external/xlate/o2n_xlate.dll
   --maxregs FILE  lines '<key> <n>': uam allocates at most n registers for
@@ -84,6 +93,18 @@ orders anything by address (its uses lists did, and its scheduler read
 uninitialised memory), so this is only a safeguard. UAM_RA_RETRIES is 16 unless set
 (more spill rounds before uam gives up; it changes nothing for shaders
 that need 3 or fewer).
+
+Compile cache (--cache): before uam runs on a source, the cache is asked
+for the module the same uam made from the same source; a hit is linked into
+dksh/ (copied where the cache is on another file system) and recorded in
+comp/ like a compile. Every new result goes into the cache: modules, uam's
+refusals, and modules made without 'precise'; not crashes or timeouts of
+both tries (another machine may finish them). Entries are written through a
+temporary file and renamed, so builds sharing a cache at once only ever
+read whole ones; a module in dksh/ is never written in place (uam and the
+copies to keys of the same source replace the file), so a link into the
+cache stays as it was. The cache can be deleted at any time: what is gone is
+compiled again.
 
 Retries, each reported in results.tsv:
   - textureSize on a texture the translator took as 2D: uam rejects the
@@ -386,6 +407,9 @@ class Opts:
         self.timeout, self.mem = 3600, None
         self.uam = os.path.join(ROOT, "external", "bin", "o2n-uam")
         self.xlate = os.path.join(ROOT, "external", "xlate", "o2n_xlate.dll")
+        self.cache = os.environ.get("O2N_SHADER_CACHE", "").strip() or None
+        if self.cache and self.cache.lower() in ("0", "off", "none"):
+            self.cache = None
         pos = []
         it = iter(argv)
         for a in it:
@@ -397,8 +421,11 @@ class Opts:
                 self.second = False
             elif a == "--fix-pack":
                 self.fix_pack = True
+            elif a == "--no-cache":
+                self.cache = None
             elif a in ("--keys", "--images", "--pack", "--part-mib", "-j", "--timeout",
-                       "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile"):
+                       "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile",
+                       "--cache"):
                 v = next(it, None)
                 if v is None:
                     die("%s needs a value" % a)
@@ -424,6 +451,8 @@ class Opts:
                     self.maxregs.update(read_maxregs(v))
                 elif a == "--profile":
                     self.profile = v
+                elif a == "--cache":
+                    self.cache = v or None
                 else:
                     self.xlate = v
             elif a.startswith("-"):
@@ -1051,6 +1080,87 @@ class MemBudget:
             self.cond.notify_all()
 
 
+def unlink_quiet(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def place(src, dst):
+    """dst becomes a link to src (a copy on another file system), replacing
+    whatever was at dst; never written in place."""
+    tmp = "%s.%d.%d.tmp" % (dst, os.getpid(), threading.get_ident())
+    unlink_quiet(tmp)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+# Environment settings uam reads that change what it makes (O2N_UAM_MAXREG
+# is the register cap, part of the key on its own).
+UAM_ENV = re.compile(r"(UAM_|O2N_UAM_|NV50_)")
+
+
+class CompileCache:
+    """Compiled sources shared by every work dir that names the same cache
+    directory (--cache; see "Compile cache" above)."""
+
+    def __init__(self, root, uam_hash, env):
+        self.root = os.path.abspath(os.path.expanduser(root))
+        settings = sorted("%s=%s" % kv for kv in env.items()
+                          if UAM_ENV.match(kv[0]) and kv[0] != "O2N_UAM_MAXREG")
+        self.salt = "o2n-uam-cache 1\0%s\0%s" % (uam_hash, "\0".join(settings))
+        self.hits = self.stored = 0
+        self.lock = threading.Lock()
+        os.makedirs(self.root, exist_ok=True)
+
+    def _base(self, glsl_hash, stage, cap):
+        k = hashlib.sha1(("%s\0%s\0%s\0%d" % (self.salt, glsl_hash, stage, cap)).encode())
+        k = k.hexdigest()
+        return os.path.join(self.root, k[:2], k)
+
+    def has(self, glsl_hash, stage, cap):
+        return os.path.exists(self._base(glsl_hash, stage, cap) + ".json")
+
+    def get(self, glsl_hash, stage, cap, dst):
+        """The record of the earlier compile ({rc, err, secs, note}) with its
+        module placed at dst, or None."""
+        b = self._base(glsl_hash, stage, cap)
+        rec = read_json(b + ".json")
+        if not isinstance(rec, dict) or not isinstance(rec.get("rc"), int):
+            return None
+        try:
+            if rec["rc"] == 0:
+                if not nonempty(b + ".dksh"):
+                    return None
+                place(b + ".dksh", dst)
+            else:
+                unlink_quiet(dst)
+        except OSError:
+            return None
+        with self.lock:
+            self.hits += 1
+        return rec
+
+    def put(self, glsl_hash, stage, cap, dst, rec):
+        """Keeps the result: rec ({rc, err, secs, note}) and, for rc 0, the
+        module at dst. A failure to write it only costs a compile later."""
+        b = self._base(glsl_hash, stage, cap)
+        try:
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            if rec["rc"] == 0:
+                place(dst, b + ".dksh")
+            tmp = "%s.json.%d.%d.tmp" % (b, os.getpid(), threading.get_ident())
+            with open(tmp, "w") as f:
+                json.dump({k: rec[k] for k in ("rc", "err", "secs", "note")}, f)
+            os.replace(tmp, b + ".json")
+        except OSError:
+            return
+        with self.lock:
+            self.stored += 1
+
+
 class Compiler:
     def __init__(self, opts):
         self.opts = opts
@@ -1063,6 +1173,12 @@ class Compiler:
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
         self.budget = MemBudget(opts.mem if opts.mem else free_memory() - (2 << 30))
+        self.cache = None
+        if getattr(opts, "cache", None):
+            try:
+                self.cache = CompileCache(opts.cache, self.uam_hash, self.env)
+            except OSError as e:
+                print("o2n_shbuild: no compile cache (%s: %s)" % (opts.cache, e), flush=True)
 
     @contextlib.contextmanager
     def slot(self, src):
@@ -1080,6 +1196,7 @@ class Compiler:
         env = self.env
         if cap:
             env = dict(env, O2N_UAM_MAXREG=str(cap))
+        unlink_quiet(dst)  # may be a link into the compile cache: never written in place
         try:
             with self.slot(src):
                 r = subprocess.run(self.prefix + [self.opts.uam, "-s", UAM_STAGE[st], "-o", dst,
@@ -1112,14 +1229,29 @@ class Compiler:
                 if not same:
                     with self.kept_lock:
                         self.kept += 1
+                elif self.cache and m["rc"] >= 0 and not self.cache.has(h, st, cap):
+                    # a work dir built before the cache, or with another one
+                    self.cache.put(h, st, cap, dst, {"rc": m["rc"], "err": m.get("err", ""),
+                                                     "secs": m.get("secs", 0),
+                                                     "note": m.get("note", "")})
                 return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
+        if self.cache:
+            hit = self.cache.get(h, st, cap, dst)
+            if hit is not None:
+                self._memo(memo, h, cap, hit["rc"], hit.get("err", ""), hit.get("secs", 0),
+                           hit.get("note", ""))
+                return key, hit["rc"], hit.get("err", ""), hit.get("secs", 0), hit.get("note", "")
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
             f.write(data)
         try:
-            return self._compile(key, st, src, dst, memo, h, data, cap)
+            out = self._compile(key, st, src, dst, memo, h, data, cap)
         finally:
             os.unlink(src)
+        _key, rc, err, secs, note = out
+        if self.cache and rc >= 0:  # not a crash or timeout of both tries
+            self.cache.put(h, st, cap, dst, {"rc": rc, "err": err, "secs": secs, "note": note})
+        return out
 
     def _compile(self, key, st, src, dst, memo, h, data, cap):
         t0 = time.time()
@@ -1140,16 +1272,22 @@ class Compiler:
                 err = err + "; without precise: " + err2[:300]
         if rc != 0 and os.path.exists(dst):
             os.unlink(dst)
-        out = {"glsl": h, "uam": self.uam_hash, "rc": rc, "err": err[:2000],
-               "secs": round(time.time() - t0, 2), "note": note}
+        out = self._memo(memo, h, cap, rc, err[:2000], round(time.time() - t0, 2), note)
+        return key, rc, out["err"], out["secs"], note
+
+    def _memo(self, memo, h, cap, rc, err, secs, note):
+        """Writes the compile's record comp/<key>.json; returns it."""
+        out = {"glsl": h, "uam": self.uam_hash, "rc": rc, "err": err, "secs": secs,
+               "note": note}
         if self.uam_id:
             out["uam_id"] = self.uam_id
         if cap:
             out["maxreg"] = cap
-        with open(memo + ".tmp", "w") as f:
+        tmp = "%s.%d.tmp" % (memo, threading.get_ident())
+        with open(tmp, "w") as f:
             json.dump(out, f)
-        os.replace(memo + ".tmp", memo)
-        return key, rc, out["err"], out["secs"], note
+        os.replace(tmp, memo)
+        return out
 
 
 def compile_all(opts, comp, todo):
@@ -1187,14 +1325,17 @@ def compile_all(opts, comp, todo):
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
               "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, len(reps)),
               flush=True)
+    if c.cache and (c.cache.hits or c.cache.stored):
+        print("o2n_shbuild: %s%d of %d sources taken from the compile cache, %d added to it "
+              "(%s)" % (lab, c.cache.hits, len(reps), c.cache.stored, c.cache.root), flush=True)
     dk = os.path.join(opts.work, "dksh")
     for g in groups.values():
         rep = g[0]["key"]
         rc, err, _secs, note = comp[rep]
         for j in g[1:]:
             k = j["key"]
-            if rc == 0:
-                shutil.copyfile(os.path.join(dk, rep + ".dksh"), os.path.join(dk, k + ".dksh"))
+            if rc == 0:  # replaced, not written in place: it may be linked into the cache
+                place(os.path.join(dk, rep + ".dksh"), os.path.join(dk, k + ".dksh"))
             comp[k] = (rc, err, 0.0, note)
 
 

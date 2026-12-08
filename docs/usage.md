@@ -87,6 +87,14 @@ this takes depend on the game. Keep the outputs outside the checkout.
    and keeps the better one (much slower, very small gain). Shaders that
    failed are listed in `<work dir>/failed.txt`.
 
+   `--cache <dir>` shares compiled shaders between work dirs: a shader that
+   any build already compiled with the same uam is taken from the cache
+   instead of compiled again. That makes a new game version, a new work dir
+   or a fresh extraction much faster: only the new shaders are compiled.
+   The desktop app uses `<work folder>/uam-cache`. You can delete the cache
+   at any time; what is gone is compiled again. `O2N_SHADER_CACHE` sets
+   the folder without the option (`off`: none).
+
    After a new uam (a new version of Ounce2NX), a rerun compiles only the
    shaders the new uam changes, plus the ones that failed.
    [`tools/shaders/uam/changes.json`](../tools/shaders/uam/changes.json)
@@ -121,6 +129,13 @@ python3 -I tools/host/o2n_movies.py --list <dump>/updates/<version>/romfs <work 
 python3 -I tools/host/o2n_movies.py [--max 960x540] [--fps 30] \
     <dump>/updates/<version>/romfs <work dir>     # writes <work dir>/movies.pack
 ```
+
+It uses the ffmpeg installed on your computer: the one on the `PATH`, else
+the usual install folders (`/usr/local/bin`, `/usr/bin`, `/snap/bin`,
+Homebrew, `~/.local/bin`, `~/bin`, `/opt/ffmpeg*/bin`), the first that has
+the libvpx-vp9 encoder. `--ffmpeg` and `--ffprobe`, or the `O2N_FFMPEG` and
+`O2N_FFPROBE` variables, choose one yourself. `python3 -I
+tools/host/o2n_ffmpeg.py` shows which one it finds.
 
 For a game that loads code at run time, fetch its modules first (as for the
 shader pack). Set `movie_pack = <work dir>/movies.pack` in `local.ini`, then

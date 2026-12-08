@@ -48,6 +48,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import o2n_cra  # noqa: E402
 from o2n_shextract import saved_modules  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import o2n_ffmpeg  # noqa: E402
+
+# The local ffmpeg and ffprobe (main sets them: --ffmpeg/--ffprobe, else the
+# installed ones o2n_ffmpeg.find picks). An encode on --remote runs that
+# machine's own "ffmpeg".
+TOOLS = {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"}
+
 EBML = b"\x1a\x45\xdf\xa3"
 SEGMENT = b"\x18\x53\x80\x67"
 VOID = 0xEC
@@ -248,7 +256,7 @@ def run(cmd, **kw):
 
 
 def probe(path):
-    j = json.loads(run(["ffprobe", "-v", "error", "-show_entries",
+    j = json.loads(run([TOOLS["ffprobe"], "-v", "error", "-show_entries",
                         "stream=index,codec_type,codec_name,width,height,r_frame_rate,pix_fmt,"
                         "color_range,color_space,color_primaries,color_transfer:"
                         "format=duration", "-of", "json", path]))
@@ -273,7 +281,7 @@ def head_info(romfs, m, scratch):
 
 def packets(path):
     """Video and audio packet counts, and key frame times of the video."""
-    out = run(["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,flags",
+    out = run([TOOLS["ffprobe"], "-v", "error", "-show_entries", "packet=stream_index,pts_time,flags",
                "-of", "csv=p=0", path])
     info = probe(path)
     vi = info["video"]["index"]
@@ -355,14 +363,15 @@ def wanted(a, v):
         bool(a.fps) and rate(v.get("r_frame_rate")) > a.fps + 0.01
 
 
-def ffmpeg_args(a, info, keys, src, dst):
+def ffmpeg_args(a, info, keys, src, dst, exe=None):
+    """exe: the ffmpeg to run (default the local one)."""
     v = info["video"]
     w, h = target_size(v["width"], v["height"], a.max[0], a.max[1])
     vf = "scale=%d:%d:flags=lanczos,format=yuv420p" % (w, h)
     if a.fps and rate(v.get("r_frame_rate")) > a.fps + 0.01:
         vf = "fps=%d," % a.fps + vf
     kbps = cap_kbps(a, v)
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+    cmd = [exe or TOOLS["ffmpeg"], "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
     if a.hwdec == "vaapi":
         cmd += ["-hwaccel", "vaapi", "-hwaccel_device", a.vaapi_device]
     cmd += ["-i", src, "-map", "0", "-c:a", "copy", "-fps_mode", "passthrough",
@@ -415,7 +424,7 @@ def encode_now(a, m, src, dst):
                            "stat -c %%s %s" % shlex.quote(rsrc)], capture_output=True, text=True)
     if have.returncode or have.stdout.strip() != str(os.path.getsize(src)):
         run(["scp", "-q", src, "%s:%s" % (a.remote, rsrc)])
-    cmd, _ = ffmpeg_args(a, info, keys, rsrc, rdst + ".part")
+    cmd, _ = ffmpeg_args(a, info, keys, rsrc, rdst + ".part", exe="ffmpeg")
     run(["ssh", "-o", "BatchMode=yes", a.remote,
          " ".join(shlex.quote(c) for c in cmd) + " && mv %s %s" % (
              shlex.quote(rdst + ".part"), shlex.quote(rdst))])
@@ -493,7 +502,19 @@ def main():
     ap.add_argument("--only", action="append", default=[], help="only this movie (repeatable)")
     ap.add_argument("--list", action="store_true", help="list the movies and stop")
     ap.add_argument("--pack", help="output (default WORK/movies.pack)")
+    ap.add_argument("--ffmpeg", help="the ffmpeg to run (default: the installed one with "
+                    "libvpx-vp9, tools/host/o2n_ffmpeg.py)")
+    ap.add_argument("--ffprobe", help="the ffprobe to run (default: beside that ffmpeg)")
     a = ap.parse_args()
+    if a.ffmpeg and a.ffprobe:
+        TOOLS.update(ffmpeg=a.ffmpeg, ffprobe=a.ffprobe)
+    else:
+        # --list and --remote encode nothing here: any ffprobe will do.
+        ff, fp, why = o2n_ffmpeg.find()
+        if why and not (a.ffmpeg or a.list or a.remote):
+            sys.exit("o2n_movies: ffmpeg with VP9: %s" % why)
+        TOOLS.update(ffmpeg=a.ffmpeg or ff or "ffmpeg",
+                     ffprobe=a.ffprobe or fp or o2n_ffmpeg.ffprobe_for(a.ffmpeg) or "ffprobe")
     try:
         a.max = tuple(int(x) for x in a.max.lower().split("x"))
         assert len(a.max) == 2 and min(a.max) >= 16

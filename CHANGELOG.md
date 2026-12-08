@@ -3,6 +3,21 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## Unreleased
+
+### Improved
+
+- Shader packs: compiled shaders are kept in a cache in the work folder
+  (`uam-cache`) and shared by every game, game version and build. Building
+  the pack for a new game version, in a new work folder or after a fresh
+  extraction compiles only the shaders no build compiled before. Shaders
+  already compiled in existing work folders go into the cache at their next
+  build.
+- Movie packs: the ffmpeg installed on your PC is found even when it is not
+  on the app's `PATH` (for example `/usr/local/bin`, `/snap/bin`, Homebrew
+  or `~/.local/bin` with an AppImage started from the menu), and an ffmpeg
+  without VP9 is passed over for an installed one that has it.
+
 ## 0.1.3
 
 Build your titles again for this version.
