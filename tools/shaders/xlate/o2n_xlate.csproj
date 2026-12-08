@@ -7,6 +7,13 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Each process translates a few hundred shaders and ends: methods are
+         compiled once, fully optimised, instead of first quickly and again
+         once hot (tiered compilation). About 14% less time per shader on
+         test shaders; the output is the same. A runtimeconfig.json setting:
+         the assemblies, and so the work dirs' translator stamp, stay as
+         they are. -->
+    <TieredCompilation>false</TieredCompilation>
     <RyuSrc Condition="'$(RyuSrc)' == ''">$(MSBuildThisFileDirectory)../../../third_party/ryujinx-shader</RyuSrc>
   </PropertyGroup>
   <ItemGroup>

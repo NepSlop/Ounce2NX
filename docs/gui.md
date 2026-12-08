@@ -69,8 +69,8 @@ To run a build from source instead: `make gui`, then
 - **Activity**: what the tools printed. IP addresses, console serials and
   title IDs are hidden, so it can be shared.
 - **Settings**: how shader packs are built.
-  - **Threads**: how many compiles run at once. Default: every CPU thread
-    but two.
+  - **Threads**: how many compiles run at once. Default: every CPU thread,
+    at a low priority so the rest of the PC stays responsive.
   - **Memory**: how many GiB the compiles may use. Default: the free memory
     minus 2 GiB.
   - **Best of two**: builds each shader two ways and keeps the faster one.

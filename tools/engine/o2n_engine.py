@@ -450,6 +450,10 @@ FIX = {
     "output": {
         "any": "Choose a folder outside the checkout, or its private folder",
     },
+    "work_slow": {
+        "any": "Choose a work folder on this system's own drive (Setup, Where files go), for "
+               "example in your home folder; in WSL2 not under /mnt/c",
+    },
     "memory": {
         "any": "Shader packs need 16 GB of memory; with less, build the shader pack on "
                "another computer",
@@ -610,10 +614,14 @@ def doctor_checks():
                      ("%.0f GB" % (mem / (1 << 30))) if mem else "unknown",
                      warn=bool(mem) and mem < 16 << 30))
     wfree = free_bytes(work_root())
+    wslow = slow_filesystem(work_root())
     out.append(check("work", "Room for shader work", ["shaders"],
-                     wfree is not None and wfree >= WORK_FREE,
+                     wfree is not None and wfree >= WORK_FREE and not wslow,
+                     ("%s is on a slow file system (%s): shader packs build many times slower "
+                      "there" % (work_root(), wslow)) if wslow else
                      ("%.0f GB free in %s" % (wfree / (1 << 30), work_root())) if wfree is not None
-                     else "cannot read %s" % work_root(), warn=wfree is not None))
+                     else "cannot read %s" % work_root(), warn=wfree is not None,
+                     fix_key="work_slow" if wslow else None))
     out_root = profile_mod().output_root()
     why = output_problem()
     out.append(check("output", "Output folder", ["nsp", "shaders"], not why,
@@ -1935,6 +1943,30 @@ def choose_pack(folder, key, value):
     cmd_set_local([folder, "%s=%s" % (key, value)])
 
 
+# File systems on which each file operation is a network round trip: a
+# Windows drive in WSL2 (/mnt/c: 9p, drvfs), network shares. A shader pack
+# build makes, reads and deletes about ten files per shader: on these, a game
+# of 130,000 shaders spends hours on file operations alone.
+SLOW_FS = ("9p", "drvfs", "v9fs", "cifs", "smb3", "smbfs", "nfs", "nfs4", "fuse.sshfs")
+
+
+def slow_filesystem(path):
+    """The type of the file system that holds path when it is one of SLOW_FS
+    (/proc/mounts, the longest mount point that holds it), else None."""
+    try:
+        with open("/proc/mounts") as f:
+            mounts = [line.split()[1:3] for line in f if len(line.split()) >= 3]
+    except OSError:
+        return None
+    p = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    best, kind = "", None
+    for mnt, fs in mounts:
+        mnt = mnt.replace("\\040", " ")
+        if (p == mnt or p.startswith(mnt.rstrip("/") + "/")) and len(mnt) > len(best):
+            best, kind = mnt, fs
+    return kind if kind in SLOW_FS else None
+
+
 def free_bytes(path):
     p = path
     while p and not os.path.exists(p):
@@ -2730,6 +2762,13 @@ def cmd_job_run(args):
         if os.environ.get(JOB_DUMP_ENV):
             info["local"]["exefs"] = os.environ[JOB_DUMP_ENV]
         exefs, romfs, _ = dump_paths(info)
+        for what, path in (("The work folder", d), ("The dump", exefs)):
+            fs = slow_filesystem(path)
+            if fs:
+                emit("log", level="warn", text=redact(
+                    "%s (%s) is on a slow file system (%s): the build makes, reads and deletes "
+                    "files for every shader and takes many times longer there. Move it to this "
+                    "system's own drive (in WSL2: not under /mnt/c)." % (what, path, fs)))
         stamp = dump_stamp(info)
         extract_dir = os.path.join(d, "extract")
         build_dir = os.path.join(d, "build")

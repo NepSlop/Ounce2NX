@@ -12,6 +12,12 @@
 # uam alone (the runtime's build compiles its upscaler shaders with it;
 # needs no .NET).
 #
+# uam is linked with mimalloc (MIT, built from source at a pinned release
+# into one object file, so the binary still needs only the C and C++
+# runtimes): the compiler allocates a lot, and a compile takes about 15%
+# less time with it. Its output is the same. O2N_UAM_MALLOC=system links
+# the C library's allocator instead.
+#
 # O2N_XLATE_SELF_CONTAINED=1 publishes the translator with the .NET runtime
 # beside it (external/xlate/o2n_xlate runs on its own, with the runtime's
 # licence texts in external/xlate/licenses/): the prebuilt tools and the
@@ -26,6 +32,17 @@ UAM_COMMIT=5a5afc2bae8b55409ab36ba45be63fcb73f68993
 UAM_SRC="$ROOT/external/uam-src"
 UAM_BIN="$ROOT/external/bin/o2n-uam"
 PATCH="$ROOT/tools/shaders/uam/o2n-uam.patch"
+MI_URL=https://github.com/microsoft/mimalloc
+MI_TAG=v2.5.5
+MI_COMMIT=20b6189728baa066d555ab39982275c861b27994
+MI_SRC="$ROOT/external/mimalloc-src"
+MI_OBJ="$MI_SRC/build/mimalloc.o"
+UAM_MALLOC="${O2N_UAM_MALLOC:-mimalloc}"
+case "$UAM_MALLOC" in
+    mimalloc) UAM_MALLOC_STAMP="mimalloc-$MI_COMMIT" ;;
+    system) UAM_MALLOC_STAMP="system" ;;
+    *) echo "shader-tools: O2N_UAM_MALLOC is mimalloc or system" >&2; exit 2 ;;
+esac
 XLATE_OUT="$ROOT/external/xlate"
 VENV="$ROOT/external/shader-venv"
 FORCE=0
@@ -63,7 +80,11 @@ XLATE_SC="${O2N_XLATE_SELF_CONTAINED:-0}"
 XLATE_STAMP="$(stamp_of "$ROOT/tools/shaders/xlate" "$ROOT/third_party/ryujinx-shader")-sc$XLATE_SC"
 
 # --- uam ---------------------------------------------------------------------
-if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
+# The allocator is not part of uam's source identity (UAM_STAMP, its
+# --o2n-id): the modules are the same with either. Its own stamp file says
+# which one the binary has.
+if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP" ||
+        [ "$(cat "$UAM_BIN.malloc" 2>/dev/null)" != "$UAM_MALLOC_STAMP" ]; then
     need git "to fetch uam"
     need meson "to build uam"
     need ninja "to build uam"
@@ -89,10 +110,37 @@ if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
             fail "meson could not set up uam's build"
         fi
     fi
+    link_args=""
+    if [ "$UAM_MALLOC" = mimalloc ]; then
+        need cc "to build mimalloc for uam"
+        if [ ! -d "$MI_SRC/.git" ]; then
+            echo "shader-tools: cloning mimalloc into external/mimalloc-src"
+            git clone --quiet "$MI_URL" "$MI_SRC"
+        fi
+        if [ "$(git -C "$MI_SRC" rev-parse HEAD 2>/dev/null)" != "$MI_COMMIT" ]; then
+            git -C "$MI_SRC" fetch --quiet origin tag "$MI_TAG"
+            git -C "$MI_SRC" checkout --quiet --force "$MI_COMMIT"
+        fi
+        mkdir -p "$MI_SRC/build"
+        # One object holding all of mimalloc, with malloc, free, new and
+        # delete of its own: linked into uam, they take the place of the C
+        # library's (static.c with MI_MALLOC_OVERRIDE, as mimalloc's
+        # mimalloc-obj target builds it).
+        cc -O2 -DNDEBUG -DMI_MALLOC_OVERRIDE -ftls-model=initial-exec -fvisibility=hidden \
+            -I"$MI_SRC/include" -c "$MI_SRC/src/static.c" -o "$MI_OBJ.tmp"
+        mv -f "$MI_OBJ.tmp" "$MI_OBJ"
+        link_args="$MI_OBJ"
+    fi
+    if ! out="$(meson configure "$UAM_SRC/build" -Dcpp_link_args="$link_args" 2>&1)"; then
+        echo "$out" >&2
+        fail "meson could not set uam's link options"
+    fi
     # The same binary from the same source at any time on this computer: a
     # shader pack build takes a uam of the same binary as the same, without
     # looking at changes.json. GCC's __DATE__ and __TIME__ take this. (Other
     # computers and compilers make other binaries of the same source.)
+    # Linked again every time: ninja does not see the allocator object.
+    rm -f "$UAM_SRC/build/uam"
     SOURCE_DATE_EPOCH="$(git -C "$UAM_SRC" show -s --format=%ct HEAD)" ninja -C "$UAM_SRC/build"
     # The binary being replaced, by the hash shader pack builds keep it under
     # (o2n_shbuild.py file_hash) and the source it was built from: compile
@@ -109,7 +157,8 @@ print(file_hash([sys.argv[2]]))' "$ROOT/tools/shaders" "$UAM_BIN") $(cat "$UAM_B
     cp "$UAM_SRC/build/uam" "$UAM_BIN.tmp"
     mv -f "$UAM_BIN.tmp" "$UAM_BIN"
     echo "$UAM_STAMP" > "$UAM_BIN.stamp"
-    echo "shader-tools: built $UAM_BIN"
+    echo "$UAM_MALLOC_STAMP" > "$UAM_BIN.malloc"
+    echo "shader-tools: built $UAM_BIN (allocator: $UAM_MALLOC)"
 else
     echo "shader-tools: uam already built at $UAM_BIN"
 fi

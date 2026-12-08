@@ -37,10 +37,12 @@ int cpuThreads()
     return std::max(1, (int)std::thread::hardware_concurrency());
 }
 
-// The builder's default (o2n_shbuild.py default_jobs): every thread but two.
+// The builder's default (o2n_shbuild.py default_jobs): every thread. The
+// build runs at a low priority (nice 10), so it only takes what the rest of
+// the PC leaves.
 int defaultThreads()
 {
-    return std::max(1, cpuThreads() - 2);
+    return std::max(1, cpuThreads());
 }
 
 // A whole number from lo to hi, else -1.

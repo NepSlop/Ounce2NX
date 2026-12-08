@@ -39,7 +39,8 @@ options:
                   --fix-pack says when the parts are written whole instead).
                   Without it the parts are written and that fix pack removed
   -j N            translator and uam processes at once (default: every CPU
-                  thread but two, at least one)
+                  thread; the build runs at a low priority, nice 10, so the
+                  rest of the machine comes first)
   --timeout S     seconds per uam compile (default 3600)
   --mem-gib N     memory the uam compiles may use at once (default: the
                   memory free when the build starts, less 2 GiB). Each
@@ -83,7 +84,9 @@ tools/shaders/uam/changes.json), and every failed one or one built without
 everything again (docs/usage.md, "Shader pack").
 
 Steps, in batches: the code and constant segment of each shader go to in/;
-the translator (tools/shaders/xlate) writes glsl/<key>.glsl and
+the translator (tools/shaders/xlate; chunks of 300 shaders per process, J
+processes at once, the largest shaders first; xlate_times.tsv lists each
+chunk's time) writes glsl/<key>.glsl and
 glsl/<key>.json; the GLSL is then kept gzip-compressed (glsl/<key>.glsl.gz,
 about a seventh of the size; read it with zcat) and the batch's in/ files
 are deleted. uam compiles each distinct GLSL source, unpacked to tmp/ for the
@@ -389,9 +392,28 @@ def read_maxregs(path):
     return caps
 
 
+def cpu_threads():
+    """The CPU threads this process may run on (a container or WSL may have
+    fewer than the machine)."""
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
 def default_jobs():
-    """Every CPU thread but two (for the rest of the machine), at least one."""
-    return max(1, (os.cpu_count() or 1) - 2)
+    """Every CPU thread. The build runs at a low priority (main: nice 10),
+    so the rest of the machine still comes first; leaving two threads idle
+    instead cost a quarter of the build on an 8-thread PC, half on 4."""
+    return cpu_threads()
+
+
+def lower_priority():
+    """This build and the processes it starts (translator, uam) give way to
+    everything else on the machine (POSIX nice 10)."""
+    if hasattr(os, "nice"):
+        with contextlib.suppress(OSError):
+            os.nice(10)
 
 
 class Opts:
@@ -751,7 +773,7 @@ def save_jobs(opts, jobs, old=None):
 
 # --- translation ------------------------------------------------------------------
 
-BATCH = 300  # jobs per translator process and batch
+CHUNK = 300  # jobs per translator process (its start costs about 0.2 s)
 
 
 DONE_NAME = "xlate_done.txt"  # a translator's pass over every shader, so far
@@ -800,44 +822,51 @@ def finish_translation(work, tools):
         os.unlink(os.path.join(work, DONE_NAME))
 
 
+def write_fails(opts, fails):
+    tmp = os.path.join(opts.work, "xlate_fails.tsv.tmp")
+    with open(tmp, "w") as f:
+        for key, (msg, where) in sorted(fails.items()):
+            f.write("%s\t%s\t%s\n" % (key, msg.replace("\t", " "), where.replace("\t", " ")))
+    os.replace(tmp, os.path.join(opts.work, "xlate_fails.tsv"))
+
+
 def translate(opts, jobs, fails, log=False):
-    """Runs the translator on jobs, in batches of J processes: their inputs
-    are written first, their GLSL compressed and their inputs deleted after.
-    Fills fails with {key: (message, where)} and removes the keys it
-    translated. With log, each finished batch's keys are added to the work
-    dir's unfinished pass (translation_plan)."""
+    """Runs the translator on jobs: chunks of CHUNK jobs, one translator
+    process each, J at once, each started as soon as one ends (no chunk
+    waits for a slower one). A chunk's inputs are written just before its
+    process starts and deleted after, and its GLSL compressed. Fills fails
+    with {key: (message, where)} and removes the keys it translated. With
+    log, each finished chunk's keys are added to the work dir's unfinished
+    pass (translation_plan), after xlate_fails.tsv has its failures."""
     if not jobs:
         return
-    step = BATCH * opts.j
-    for b in range(0, len(jobs), step):
-        batch = jobs[b:b + step]
-        write_inputs(opts, batch)
-        try:
-            translate_batch(opts, batch, fails)
-        finally:
-            drop_inputs(batch)
-        pack_all_glsl(opts, [j["key"] for j in batch])
-        if log:
-            with open(os.path.join(opts.work, DONE_NAME), "a") as f:
-                f.write("".join(j["key"] + "\n" for j in batch))
-        if len(jobs) > step:
-            print("o2n_shbuild: %stranslated %d of %d" % (
-                getattr(opts, "label", ""), min(b + step, len(jobs)), len(jobs)), flush=True)
-
-
-def translate_batch(opts, jobs, fails):
     gd = os.path.join(opts.work, "glsl")
     os.makedirs(gd, exist_ok=True)
-    n = min(opts.j, len(jobs))
-    chunks = [jobs[i::n] for i in range(n)]
+    os.makedirs(os.path.join(opts.work, "in"), exist_ok=True)
+    # Largest first, dealt out in turn: the long chunks start early instead
+    # of being the last ones left running.
+    size = {j["key"]: opts.rows[j["key"]][4] for j in jobs if j["key"] in opts.rows}
+    order = sorted(jobs, key=lambda j: -size.get(j["key"], 0))
+    # At least one chunk per process: a small set uses every thread too.
+    n = max(1, min(max(-(-len(order) // CHUNK), opts.j), len(order)))
+    chunks = [order[i::n] for i in range(n)]
+    chunks.sort(key=lambda c: -sum(size.get(j["key"], 0) for j in c))
+    lab = getattr(opts, "label", "")
 
     def run(i, chunk):
+        t0 = time.monotonic()
+        write_inputs(opts, chunk)
         jp = os.path.join(opts.work, "xlate.%d.json" % i)
-        with open(jp, "w") as f:
-            json.dump(chunk, f)
-        r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
-                           ([opts.host] if opts.host else []), capture_output=True, text=True)
-        os.unlink(jp)
+        try:
+            with open(jp, "w") as f:
+                json.dump(chunk, f)
+            r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
+                               ([opts.host] if opts.host else []), capture_output=True,
+                               text=True, stdin=subprocess.DEVNULL)
+        finally:
+            drop_inputs(chunk)
+            with contextlib.suppress(OSError):
+                os.unlink(jp)
         out = {}
         for line in r.stderr.splitlines():
             if line.startswith("FAIL\t"):
@@ -845,18 +874,39 @@ def translate_batch(opts, jobs, fails):
                 out[key] = (msg, where)
         if r.returncode not in (0, 1) and not out:
             die("the translator failed: %s" % r.stderr.strip()[-500:])
-        return out
+        for j in chunk:
+            pack_glsl(opts, j["key"])
+        return chunk, out, time.monotonic() - t0
 
-    with cf.ThreadPoolExecutor(n) as ex:
-        new = {}
-        for out in ex.map(lambda a: run(*a), enumerate(chunks)):
-            new.update(out)
-    for j in jobs:
-        fails.pop(j["key"], None)
-    fails.update(new)
-    with open(os.path.join(opts.work, "xlate_fails.tsv"), "w") as f:
-        for key, (msg, where) in sorted(fails.items()):
-            f.write("%s\t%s\t%s\n" % (key, msg.replace("\t", " "), where.replace("\t", " ")))
+    t_start, done, shown, slow = time.monotonic(), 0, 0.0, []
+    with cf.ThreadPoolExecutor(min(opts.j, len(chunks))) as ex:
+        futs = [ex.submit(run, i, c) for i, c in enumerate(chunks)]
+        for fu in cf.as_completed(futs):
+            chunk, out, secs = fu.result()
+            for j in chunk:
+                fails.pop(j["key"], None)
+            fails.update(out)
+            write_fails(opts, fails)
+            if log:
+                with open(os.path.join(opts.work, DONE_NAME), "a") as f:
+                    f.write("".join(j["key"] + "\n" for j in chunk))
+            done += len(chunk)
+            slow.append((secs, len(chunk), max(chunk, key=lambda j: size.get(j["key"], 0))))
+            now = time.monotonic()
+            if len(jobs) > CHUNK and (done == len(jobs) or now - shown >= 2):
+                shown = now
+                print("o2n_shbuild: %stranslated %d of %d" % (lab, done, len(jobs)), flush=True)
+    write_fails(opts, fails)
+    took = time.monotonic() - t_start
+    if len(jobs) > CHUNK:
+        print("o2n_shbuild: %stranslating took %.0f s for %d shaders (%.0f ms each, %d at once)"
+              % (lab, took, len(jobs), 1000 * took * min(opts.j, len(chunks)) / len(jobs),
+                 min(opts.j, len(chunks))), flush=True)
+        slow.sort(key=lambda t: -t[0])
+        with open(os.path.join(opts.work, "xlate_times.tsv"), "w") as f:
+            f.write("seconds\tshaders\tlargest\tits code bytes\n")
+            for secs, cnt, big in slow:
+                f.write("%.1f\t%d\t%s\t%d\n" % (secs, cnt, big["key"], size.get(big["key"], 0)))
 
 
 def load_fails(opts):
@@ -1504,6 +1554,7 @@ def norm(msg):
 
 def main():
     opts = Opts(sys.argv[1:])
+    lower_priority()
     for sub in ("glsl", "dksh", "comp"):
         os.makedirs(os.path.join(opts.work, sub), exist_ok=True)
     rows = load_extract(opts.extract)

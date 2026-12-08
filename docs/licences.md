@@ -29,7 +29,7 @@ Texts that no fetched source carries as a file of its own are in
 - The desktop app: borealis, portable-file-dialogs (WTFPL), IBM Plex
   (OFL-1.1) and stb (MIT or public domain).
 - The tools: hacBrewPack (GPL-2.0) with Mbed TLS 2.16.12, npdmtool and
-  nacptool (ISC), uam (zlib) with Mesa code (MIT), and the shader translator
+  nacptool (ISC), uam (zlib) with Mesa code (MIT) and mimalloc (MIT), and the shader translator
   (Ryujinx's library and nxnative's additions, MIT) with the .NET runtime
   (MIT).
 - The AppImage adds SDL2 (zlib), Python 3.12 (PSF-2.0) with its libraries,
