@@ -68,6 +68,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import o2n_cra  # noqa: E402
 
+# Bump when extraction changes its output format, keys or bytes.
+EXTRACT_FORMAT = 1
+IDRK_SPLIT_MIN_BYTES = 64 << 20
+# Ranges a large IDRK/PDRK archive is scanned in: fixed, so the output does
+# not depend on the number of workers.
+IDRK_RANGES = 64
+
 CTL_MAGIC = bytes.fromhex("34127698")
 GLSLC_MAGIC = b"\x91\x68\x86\x19"
 BNSH_MAGIC = b"BNSH\0\0\0\0"
@@ -372,13 +379,33 @@ def idrk_data(d, a, b, flags, head=0):
     return b"".join(out)
 
 
-def idrk_shaders(path, label, found):
+def idrk_shaders(path, label, found, entries=None):
     """KTGL keeps its shaders in G2S containers ('_S2G') and system resources
     ('_DOK') of GLSLC outputs; only those entries are inflated."""
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        for a, b, flags in idrk_entries(d):
+        for a, b, flags in idrk_entries(d) if entries is None else entries:
             if idrk_data(d, a, b, flags, 4) in (b"_S2G", b"_DOK"):
                 glslc_shaders(idrk_data(d, a, b, flags), "%s#IDRK@%#x" % (label, a), found)
+
+
+def idrk_ranges(path, size, workers):
+    """Contiguous runs of entries, weighted by their stored lengths."""
+    if workers < 2 or size < IDRK_SPLIT_MIN_BYTES:
+        return []
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+        entries = list(idrk_entries(d))
+    total = sum(b - a for a, b, _ in entries)
+    target = max(1, (total + workers - 1) // workers)
+    start, weight = 0, 0
+    ranges = []
+    for i, (a, b, _) in enumerate(entries, 1):
+        weight += b - a
+        if weight >= target:
+            ranges.append((entries[start:i], weight))
+            start, weight = i, 0
+    if start < len(entries):
+        ranges.append((entries[start:], weight))
+    return ranges if len(ranges) > 1 else []
 
 
 def kt_gz(d):
@@ -650,6 +677,11 @@ class ScanJob(NamedTuple):
     cra_range: int = 0
     cra: tuple | None = None
     batch: bool = False
+    idrk: tuple | None = None  # entries of one range of a large IDRK/PDRK archive
+
+    @property
+    def ranged(self):
+        return self.cra is not None or self.idrk is not None
 
 
 def job_order(job):
@@ -672,6 +704,10 @@ def scan_task(jobs, part, nros):
 
     try:
         for job in jobs:
+            if job.idrk is not None:
+                idrk_shaders(job.path, job.label, found, job.idrk)
+                record(job)
+                continue
             if job.cra is not None:
                 ranges = (job,)
             elif scan_one(job.path, job.label, found):
@@ -714,7 +750,7 @@ def scan_tasks(jobs):
 def scan_jobs(jobs, parts, workers, nros, skipped, programs):
     """Keep a bounded pool queue and yield results in first-copy order."""
     tasks = enumerate(scan_tasks(jobs))
-    remaining = collections.Counter(job.order for job in jobs if job.cra is not None)
+    remaining = collections.Counter(job.order for job in jobs if job.ranged)
     total = len(jobs) - sum(remaining.values()) + len(remaining)
     done = shaders = missing_cra = 0
     results = []
@@ -751,7 +787,7 @@ def scan_jobs(jobs, parts, workers, nros, skipped, programs):
                 missing_cra += missing
                 shaders += sum(len(index) for _, _, index, _ in records)
                 job = group[0]
-                if job.cra is not None:
+                if job.ranged:
                     remaining[job.order] -= 1
                     done += remaining[job.order] == 0
                 else:
@@ -818,10 +854,10 @@ def romfs_jobs(files, nros, skipped):
             continue  # LINKDATA reads its own index.
         small = size < LOOSE_FILE_BYTES
         job = ScanJob(path, label, size, order, batch=small and path not in links)
-        if not small:
+        if not small or size >= IDRK_SPLIT_MIN_BYTES:
             with open(path, "rb") as f:
-                head = f.read(4)
-            if head == o2n_cra.MAGIC:
+                head = f.read(8)
+            if head[:4] == o2n_cra.MAGIC and not small:
                 ranges = cra_jobs(job, nros)
                 if ranges is None:
                     skipped[CRA_NO_MODULE] += 1
@@ -829,6 +865,12 @@ def romfs_jobs(files, nros, skipped):
                 else:
                     yield from ranges
                 continue
+            if head in (IDRK, PDRK):
+                ranges = idrk_ranges(path, size, IDRK_RANGES)
+                if ranges:
+                    yield from (job._replace(cra_range=i, batch=False, idrk=tuple(entries))
+                                for i, (entries, _weight) in enumerate(ranges))
+                    continue
         yield job
 
 
