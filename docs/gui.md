@@ -43,13 +43,20 @@ To run a build from source instead: `make gui`, then
      **Stop** and **Continue** pick up where it stopped. After an app update
      whose shader compiler changes some of the pack's shaders, the step
      opens again: the new build compiles only those. A pack you picked
-     yourself gets the same check.
+     yourself gets the same check. Compiled shaders are kept in
+     `uam-cache` in the work folder and shared by every game and version:
+     a new game version compiles only its new shaders. You can delete that
+     folder to free space.
   5. **Copy to the console**: what was copied, and what changed since.
      **Copy what changed** sends only that.
 
   **Handheld clocks** (before the title) picks the clocks the game asks for
   in handheld mode. **Movie pack** (after the shader pack) re-encodes movies
   larger or faster than the size and frame rate you choose (needs ffmpeg).
+  The ffmpeg installed on your PC is found even when the app's `PATH` leaves
+  out its folder (an AppImage started from the menu): `/usr/local/bin`,
+  `/snap/bin`, Homebrew, `~/.local/bin` and the like. `O2N_FFMPEG` names
+  another one.
 
   **Remove…** at the top of a game's page deletes parts of the game on the
   SD card, or all of them (**Uninstall game**), and what the app made for it
@@ -62,8 +69,8 @@ To run a build from source instead: `make gui`, then
 - **Activity**: what the tools printed. IP addresses, console serials and
   title IDs are hidden, so it can be shared.
 - **Settings**: how shader packs are built.
-  - **Threads**: how many compiles run at once. Default: every CPU thread
-    but two.
+  - **Threads**: how many compiles run at once. Default: every CPU thread,
+    at a low priority so the rest of the PC stays responsive.
   - **Memory**: how many GiB the compiles may use. Default: the free memory
     minus 2 GiB.
   - **Best of two**: builds each shader two ways and keeps the faster one.

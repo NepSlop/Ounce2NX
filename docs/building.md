@@ -46,7 +46,8 @@ without it they stay off. Then edit `.env`:
 
 Downloads, all into `external/`: borealis and hacBrewPack at fixed commits,
 Mbed TLS 2.16.12, portable-file-dialogs and the IBM Plex fonts (checked
-against their hashes), the uam source, the translator's NuGet packages, and
+against their hashes), the uam source, mimalloc (v2.5.5, linked into uam;
+`O2N_UAM_MALLOC=system` leaves it out), the translator's NuGet packages, and
 the Python packages in `tools/shaders/requirements.txt`. No game data, keys
 or firmware.
 

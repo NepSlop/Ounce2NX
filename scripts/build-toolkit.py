@@ -45,7 +45,8 @@ On Linux every binary may link only the C and C++ runtimes (a plain system
 has nothing else), and may need no newer glibc and libstdc++ than Ubuntu
 22.04 has (GLIBC_2.35, GLIBCXX_3.4.30; checked with binutils' objdump). So
 build a release's tools on such a system, without jemalloc (uam links it
-only where it is installed; its output is the same). --allow-libs skips
+only where it is installed; its output is the same). uam's own allocator,
+mimalloc, is linked in as an object file (scripts/build-shader-tools.sh). --allow-libs skips
 both checks, for a local test only.
 """
 

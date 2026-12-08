@@ -94,7 +94,9 @@ Commands:
                               the changed shaders, to shaders.fix.pack beside
                               the pack) become o2n_shbuild.py's -j,
                               --mem-gib, --best-of-two and --fix-pack;
-                              unset: its defaults
+                              unset: its defaults. Compiled shaders are
+                              shared through <work folder>/uam-cache
+                              (O2N_SHADER_CACHE: another folder, or off)
   job-watch <folder>          follow that build until it ends
   job-status <folder>         its state; job-stop <folder> stops it
 
@@ -448,6 +450,10 @@ FIX = {
     "output": {
         "any": "Choose a folder outside the checkout, or its private folder",
     },
+    "work_slow": {
+        "any": "Choose a work folder on this system's own drive (Setup, Where files go), for "
+               "example in your home folder; in WSL2 not under /mnt/c",
+    },
     "memory": {
         "any": "Shader packs need 16 GB of memory; with less, build the shader pack on "
                "another computer",
@@ -608,10 +614,14 @@ def doctor_checks():
                      ("%.0f GB" % (mem / (1 << 30))) if mem else "unknown",
                      warn=bool(mem) and mem < 16 << 30))
     wfree = free_bytes(work_root())
+    wslow = slow_filesystem(work_root())
     out.append(check("work", "Room for shader work", ["shaders"],
-                     wfree is not None and wfree >= WORK_FREE,
+                     wfree is not None and wfree >= WORK_FREE and not wslow,
+                     ("%s is on a slow file system (%s): shader packs build many times slower "
+                      "there" % (work_root(), wslow)) if wslow else
                      ("%.0f GB free in %s" % (wfree / (1 << 30), work_root())) if wfree is not None
-                     else "cannot read %s" % work_root(), warn=wfree is not None))
+                     else "cannot read %s" % work_root(), warn=wfree is not None,
+                     fix_key="work_slow" if wslow else None))
     out_root = profile_mod().output_root()
     why = output_problem()
     out.append(check("output", "Output folder", ["nsp", "shaders"], not why,
@@ -1385,20 +1395,30 @@ def cmd_build_app(args):
     return made
 
 
+def ffmpeg_mod():
+    """tools/host/o2n_ffmpeg.py: finds the installed ffmpeg."""
+    if "o2n_ffmpeg" not in _MODULES:
+        spec = importlib.util.spec_from_file_location(
+            "o2n_ffmpeg", os.path.join(REPO, "tools", "host", "o2n_ffmpeg.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _MODULES["o2n_ffmpeg"] = mod
+    return _MODULES["o2n_ffmpeg"]
+
+
+def ffmpeg_tools():
+    """(ffmpeg, ffprobe, None) for the installed ffmpeg that encodes VP9
+    (libvpx-vp9): on the PATH, else where Linux installs it (an AppImage
+    started from a menu gets a short PATH; tools/host/o2n_ffmpeg.py), or
+    O2N_FFMPEG; else (None, None, why)."""
+    return ffmpeg_mod().find()
+
+
 def ffmpeg_check():
     """(ffmpeg's path, None) when ffmpeg and ffprobe are there and ffmpeg
     encodes VP9 (libvpx-vp9); else (None, why)."""
-    ffmpeg, ffprobe = which_any("ffmpeg"), which_any("ffprobe")
-    if not ffmpeg or not ffprobe:
-        return None, "not found" if not ffmpeg else "ffprobe not found"
-    try:
-        r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True,
-                           timeout=20)
-    except (OSError, subprocess.SubprocessError) as e:
-        return None, "%s does not run (%s)" % (ffmpeg, e)
-    if "libvpx-vp9" not in r.stdout:
-        return None, "%s has no libvpx-vp9 encoder" % ffmpeg
-    return ffmpeg, None
+    ffmpeg, _ffprobe, why = ffmpeg_tools()
+    return ffmpeg, why
 
 
 def movie_target(folder):
@@ -1428,7 +1448,7 @@ def cmd_movies(args):
         # Movies in an archive are found through the modules' file tables.
         raise Failure("no_modules", "The game's modules are not fetched yet.",
                       "Fetch them first (step 3).")
-    ffmpeg, why = ffmpeg_check()
+    ffmpeg, ffprobe, why = ffmpeg_tools()
     if why:
         raise Failure("no_ffmpeg", "ffmpeg with VP9: %s." % why, fix_for("ffmpeg"))
     check_output()
@@ -1448,8 +1468,8 @@ def cmd_movies(args):
     jobs = max(1, min(2, (os.cpu_count() or 2) // 4))
     # -u: its lines as they come (the progress), not when it ends.
     argv = [sys.executable, "-I", "-u", tool, "--jobs", str(jobs),
-            "--threads", str(max(1, min(8, (os.cpu_count() or 2) // jobs)))] + opts + \
-        ["--pack", out, romfs, work]
+            "--threads", str(max(1, min(8, (os.cpu_count() or 2) // jobs))),
+            "--ffmpeg", ffmpeg, "--ffprobe", ffprobe] + opts + ["--pack", out, romfs, work]
     total, done, first, found = 0, 0, None, None
     emit("progress", task="movies", done=0, total=0, unit="movies", text="Looking for movies")
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1923,6 +1943,30 @@ def choose_pack(folder, key, value):
     cmd_set_local([folder, "%s=%s" % (key, value)])
 
 
+# File systems on which each file operation is a network round trip: a
+# Windows drive in WSL2 (/mnt/c: 9p, drvfs), network shares. A shader pack
+# build makes, reads and deletes about ten files per shader: on these, a game
+# of 130,000 shaders spends hours on file operations alone.
+SLOW_FS = ("9p", "drvfs", "v9fs", "cifs", "smb3", "smbfs", "nfs", "nfs4", "fuse.sshfs")
+
+
+def slow_filesystem(path):
+    """The type of the file system that holds path when it is one of SLOW_FS
+    (/proc/mounts, the longest mount point that holds it), else None."""
+    try:
+        with open("/proc/mounts") as f:
+            mounts = [line.split()[1:3] for line in f if len(line.split()) >= 3]
+    except OSError:
+        return None
+    p = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    best, kind = "", None
+    for mnt, fs in mounts:
+        mnt = mnt.replace("\\040", " ")
+        if (p == mnt or p.startswith(mnt.rstrip("/") + "/")) and len(mnt) > len(best):
+            best, kind = mnt, fs
+    return kind if kind in SLOW_FS else None
+
+
 def free_bytes(path):
     p = path
     while p and not os.path.exists(p):
@@ -2070,6 +2114,7 @@ def file_stamp(path):
     return [st.st_size, st.st_mtime_ns]
 
 
+UAM_CACHE_NAME = "uam-cache"  # in the work folder: o2n_shbuild.py's compile cache
 HASHES_NAME = "hashes.json"  # in the work folder: {path: [size, mtime_ns, sha1]}
 _hashes = None
 
@@ -2670,7 +2715,15 @@ def summary_skipped(path):
 def build_options():
     """The front end's shader build settings as o2n_shbuild.py options: a
     value that is unset or not a positive number leaves its default."""
-    out = []
+    # Compiled shaders shared by every game, version and build in the work
+    # folder (o2n_shbuild.py --cache): a new game version or a fresh build
+    # compiles only the shaders no build compiled before. O2N_SHADER_CACHE
+    # names another folder, or "off".
+    cache = os.environ.get("O2N_SHADER_CACHE", "").strip()
+    if cache.lower() in ("0", "off", "none"):
+        out = ["--no-cache"]
+    else:
+        out = ["--cache", cache or os.path.join(work_root(), UAM_CACHE_NAME)]
     jobs = os.environ.get("O2N_SHADER_JOBS", "").strip()
     if jobs.isdigit() and int(jobs) > 0:
         out += ["-j", str(int(jobs))]
@@ -2709,6 +2762,13 @@ def cmd_job_run(args):
         if os.environ.get(JOB_DUMP_ENV):
             info["local"]["exefs"] = os.environ[JOB_DUMP_ENV]
         exefs, romfs, _ = dump_paths(info)
+        for what, path in (("The work folder", d), ("The dump", exefs)):
+            fs = slow_filesystem(path)
+            if fs:
+                emit("log", level="warn", text=redact(
+                    "%s (%s) is on a slow file system (%s): the build makes, reads and deletes "
+                    "files for every shader and takes many times longer there. Move it to this "
+                    "system's own drive (in WSL2: not under /mnt/c)." % (what, path, fs)))
         stamp = dump_stamp(info)
         extract_dir = os.path.join(d, "extract")
         build_dir = os.path.join(d, "build")
